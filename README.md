@@ -16,7 +16,9 @@ Requires BetterDiscord and the official Discord desktop client. No extra librari
 
 ## Use
 
-Open **Quests**, choose your filters, then click **Accept new** to accept matching visible quests. Click **Play** to run all accepted quests, or **Pause** to stop. Claim rewards in Discord when they're ready.
+1. Open **Quests** and select **Pick & accept**. Choose a reward and quest type to preview the matching quests.
+2. Select **Accept N**. After Discord confirms acceptance, select **Start N** to run the quests accepted in that batch.
+3. Follow progress in **In progress**. Open **Rewards** and claim each reward on its quest card.
 
 - **Filters:** All / New / In progress / Rewards.
 - **Parallel execution:** one video and one game/activity quest at a time.
@@ -27,7 +29,7 @@ Notification timing and sound can be adjusted in the plugin settings. New quests
 
 ## Good to know
 
-- Accept new follows your filters; Play runs **all accepted quests**.
+- **All** shows every quest. **In progress** can also start quests you've already accepted.
 - Platform selection and other manual dialogs still need your input. Stream quests need you to share a window with someone in the voice channel.
 - Don't run another quest automation plugin or script at the same time.
 - If claiming a reward fails, try your browser or phone.

@@ -2,7 +2,7 @@
  * @name DiscordQuestLauncher
  * @author Suraj64x (original script), monbev (plugin)
  * @description Quest status filters, confirmed progress, estimated queue time and play/pause controls.
- * @version 1.1.0
+ * @version 1.5.1
  * @source https://github.com/monbev/DiscordQuestLauncher
  * @updateUrl https://raw.githubusercontent.com/monbev/DiscordQuestLauncher/main/DiscordQuestLauncher.plugin.js
  */
@@ -12,8 +12,56 @@
 const NAME = "DiscordQuestLauncher";
 const PANEL_ID = "discord-quest-launcher-panel";
 const FILTER_ID = "discord-quest-launcher-filters";
-const PLUGIN_VERSION = "1.1.0";
+const PLUGIN_VERSION = "1.5.1";
+const QUEST_TASKS = ["WATCH_VIDEO", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY", "WATCH_VIDEO_ON_MOBILE"];
 const UPDATE_URL = "https://raw.githubusercontent.com/monbev/DiscordQuestLauncher/main/DiscordQuestLauncher.plugin.js";
+const NEW_QUEST_FILTERS = {
+    reward: {label: "Reward", options: {orbs: "Orbs", decoration: "Avatar Decoration", inGame: "In-Game Rewards"}},
+    type: {label: "Quest type", options: {play: "Play", watch: "Watch"}}
+};
+const REWARD_CATEGORY = {1: "inGame", 2: "inGame", 3: "decoration", 4: "orbs"};
+
+function loadNewQuestFilters(saved) {
+    return Object.fromEntries(Object.entries(NEW_QUEST_FILTERS).map(([group, {options}]) => {
+        const selected = saved?.[group];
+        return [group, Object.keys(options).filter(key => Array.isArray(selected) && selected.includes(key))];
+    }));
+}
+
+function hasNewQuestFilters({reward, type}) {
+    return reward.length > 0 || type.length > 0;
+}
+
+function matchesNewQuestFilters(quest, {reward, type}) {
+    if (reward.length) {
+        const rewards = quest?.config?.rewardsConfig?.rewards;
+        if (!Array.isArray(rewards) || !rewards.some(item => reward.includes(REWARD_CATEGORY[item?.type]))) return false;
+    }
+    if (!type.length) return true;
+    const tasks = quest?.config?.taskConfig?.tasks ?? quest?.config?.taskConfigV2?.tasks ?? {};
+    return Object.keys(tasks).some(task => tasks[task] != null && (
+        (type.includes("watch") && task.startsWith("WATCH_VIDEO")) ||
+        (type.includes("play") && /^(PLAY_|STREAM_|ACHIEVEMENT_)/.test(task))
+    ));
+}
+
+function getQuestTask(quest) {
+    const tasks = quest.config?.taskConfig?.tasks ?? quest.config?.taskConfigV2?.tasks;
+    return QUEST_TASKS.find(task => tasks?.[task] != null);
+}
+
+function runnableQuests(store, now = Date.now()) {
+    return [...store.quests.values()].filter(quest => quest.userStatus?.enrolledAt && !quest.userStatus?.completedAt &&
+        !quest.userStatus?.claimedAt && new Date(quest.config?.expiresAt).getTime() > now && getQuestTask(quest));
+}
+
+function questCount(count) {
+    return `${count} quest${count === 1 ? "" : "s"}`;
+}
+
+function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+}
 
 function questAction(button) {
     const text = `${button.textContent || ""} ${button.getAttribute?.("aria-label") || ""}`
@@ -246,7 +294,7 @@ class ParallelSession {
         return this.children.filter(child => child.active && child.current)
             .map(child => `${child.lane}: ${child.current.config?.messages?.questName || child.current.id}`);
     }
-    launch() {
+    launch(selection) {
         // Create both workers before starting either: synchronous empty/error
         // completion in one lane must not finish or cancel the other lane.
         for (const lane of ["Video", "Game / activity"]) {
@@ -257,7 +305,7 @@ class ParallelSession {
             child.lane = lane; this.children.push(child);
         }
         this.children.forEach((child, index) => {
-            try { runOriginalScript(child, index === 0 ? "video" : "other"); }
+            try { runOriginalScript(child, index === 0 ? "video" : "other", selection); }
             catch (error) { child.fail(error); }
         });
         this.starting = false; this.onUpdate(); this.checkFinished();
@@ -286,10 +334,12 @@ module.exports = class DiscordQuestLauncher {
     start() {
         if (this.enabled) return;
         this.enabled = true;
+        this.pendingBatch = null; this.pickerOpen = false;
         this.updateOwner = {}; this.updateCandidate = null; this.updateChecking = false; this.updateWriting = false;
         this.checkPluginUpdate();
         this.updateCheckTimer = setInterval(() => this.checkPluginUpdate(), 4 * 60 * 60 * 1000);
-        this.uiSettings = {state: (BdApi.Data?.load(NAME, "uiSettings") || {}).state || "all"};
+        const savedUI = BdApi.Data?.load(NAME, "uiSettings");
+        this.uiSettings = {state: savedUI?.state || "all", newQuestFilters: loadNewQuestFilters(savedUI?.newQuestFilters)};
         if (!["all", "new", "active", "rewards"].includes(this.uiSettings.state)) this.uiSettings.state = "all";
         this.noticeSettings = this.loadNoticeSettings();
         this.noticeHistory = BdApi.Data?.load(NAME, "noticeHistory") || {};
@@ -298,16 +348,8 @@ module.exports = class DiscordQuestLauncher {
         document.addEventListener?.("visibilitychange", this.noticeVisibilityListener);
         this.restartNoticeChecks(); this.checkNotices();
         BdApi.DOM.addStyle(NAME, `
-            #${PANEL_ID} { position: fixed; bottom: 24px; right: 24px; z-index: 100;
-                display: flex; align-items: center; gap: 8px; }
-            #${PANEL_ID} .dql-progress { padding: 6px 10px; border-radius: 8px;
-                background: var(--background-floating, #232428); color: var(--text-normal, #fff);
-                font: 600 13px/1.4 var(--font-primary, sans-serif); font-variant-numeric: tabular-nums;
-                box-shadow: 0 2px 8px #0003; }
-            #${PANEL_ID} .dql-progress[hidden] { display: none; }
-            #${PANEL_ID} .dql-progress { width: 280px; font-weight: 400; }
-            #${PANEL_ID} .dql-eta { color: var(--text-muted); font-size: 12px; margin-top: 4px; }
-            #${PANEL_ID} .dql-progress-row { margin-top: 8px; }
+            #${PANEL_ID} [hidden], #${PANEL_ID}[hidden] { display:none !important; }
+            #${PANEL_ID} .dql-eta { color: var(--text-secondary,var(--text-muted,#b5bac1)); font-size: 12px; margin-top: 4px; }
             #${PANEL_ID} .dql-track { position: relative; height: 6px; border-radius: 4px; overflow: hidden; margin-top: 5px; background: var(--background-modifier-accent,#454550); }
             #${PANEL_ID} .dql-track span { position: absolute; inset: 0 auto 0 0; transition: width .8s linear; border-radius: inherit; }
             #${PANEL_ID} .dql-track .dql-estimated { background: var(--brand-500,#5865f2); opacity: .4; }
@@ -315,23 +357,17 @@ module.exports = class DiscordQuestLauncher {
             #${PANEL_ID} .dql-progress-row[data-waiting="true"] { color: var(--status-warning,#f0b232); }
             #${PANEL_ID} .dql-progress-row[data-waiting="true"] .dql-track span { background: var(--status-warning,#f0b232); }
             #${PANEL_ID} .dql-state { font-size: 11px; margin-top: 3px; }
-            #${PANEL_ID} button { display: grid; place-items: center; width: 44px; height: 44px;
-                background: var(--background-floating, #232428); color: var(--text-normal, #fff);
-                border: 1px solid var(--background-modifier-accent, #454550); border-radius: 12px;
-                padding: 0; cursor: pointer; box-shadow: 0 4px 16px #0004;
-                transition: background .15s, transform .15s; }
-            #${PANEL_ID} button[data-state="pause"] { background: var(--brand-500, #5865f2); color: #fff; border-color: transparent; }
-            #${PANEL_ID} button:hover { background: var(--brand-600, #4752c4); color: #fff; transform: translateY(-1px); }
-            #${PANEL_ID} button svg { width: 20px; height: 20px; pointer-events: none; }
-            #${PANEL_ID} button:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
-            [data-dql-heading="true"] { flex-wrap: wrap; gap: 12px; }
+            [class*="contentWrapper_"]:has(> [data-dql-heading="true"] + #${PANEL_ID}) { padding-block-start:16px; }
+            [data-dql-heading="true"]:has(+ #${PANEL_ID}) {
+                flex-wrap:wrap; gap:8px 12px; padding:0; margin-block-end:12px;
+            }
+            [class*="heroWrapper_"]:has(+ [data-dql-heading="true"]) { display:none !important; }
             #${FILTER_ID} { display: flex; gap: 4px; flex-wrap: wrap; margin-left: auto;
                 padding: 0; background: transparent; }
             #${FILTER_ID} button { padding: 7px 10px; border: 0; border-radius: 7px; cursor: pointer;
                 font: 13px/1.4 var(--font-primary, sans-serif); color: var(--text-normal, #fff); background: transparent; }
-            #${FILTER_ID} button { border-radius: 0; border-bottom: 2px solid transparent; }
-            #${FILTER_ID} button[aria-pressed="true"] { border-bottom-color: var(--brand-500, #5865f2); color: var(--text-normal, #fff); }
-            #${FILTER_ID} select { background: var(--background-floating, #232428); color: var(--text-normal, #fff); border: 0; border-radius: 6px; padding: 6px; }
+            #${FILTER_ID} button:hover { background: var(--background-modifier-hover,#ffffff12); }
+            #${FILTER_ID} button[aria-pressed="true"] { background: var(--background-modifier-selected,#ffffff20); box-shadow: inset 0 -2px var(--brand-400,#7983f5); }
             #${FILTER_ID} button:focus-visible { outline: 2px solid var(--brand-500, #5865f2); }
             [data-dql-filter-hidden="true"] { display: none !important; }
             #dql-reminders { position:fixed; top:48px; right:20px; z-index:1001; display:flex; flex-direction:column; gap:12px; width:min(360px,calc(100vw - 48px)); max-height:calc(100vh - 72px); overflow:auto; }
@@ -349,11 +385,29 @@ module.exports = class DiscordQuestLauncher {
             #dql-reminders .dql-lifetime span { display:block; height:100%; background:var(--brand-500,#5865f2); transform-origin:left; transition:transform .1s linear; }
             @media (prefers-reduced-motion:reduce) { #dql-reminders .dql-lifetime span { transition:none; } }
             .dql-reward-hint { padding:12px; margin-top:16px; border-radius:8px; background:var(--background-secondary,#232428); border-left:3px solid var(--brand-500,#5865f2); color:var(--text-normal,#fff); font:13px/1.5 var(--font-primary,sans-serif); }
-            #${PANEL_ID} { position:static; display:block; margin:0 0 20px; padding:16px; border:1px solid var(--background-modifier-accent,#454550); border-radius:12px; background:var(--background-secondary,#232428); }
-            #${PANEL_ID} .dql-run-header { display:flex; align-items:center; justify-content:space-between; gap:16px; }
-            #${PANEL_ID} .dql-run-status { font-size:14px; font-weight:600; }
-            #${PANEL_ID} .dql-run-help { color:var(--text-muted); font-size:12px; margin-top:4px; }
-            #${PANEL_ID} .dql-progress { display:block; width:auto; padding:0; margin-top:14px; background:transparent; box-shadow:none; font-size:13px; }
+            #${PANEL_ID} { margin:0; padding:12px; border:1px solid var(--background-modifier-accent,#454550); border-radius:12px;
+                background:var(--background-secondary,#232428); color:var(--header-primary,var(--text-normal,#f2f3f5)); font:14px/1.4 var(--font-primary,sans-serif); }
+            #${PANEL_ID} .dql-next { margin:0; color:var(--text-secondary,var(--header-secondary,#b5bac1)); }
+            #${PANEL_ID} .dql-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 16px; }
+            #${PANEL_ID} .dql-actions { display:flex; flex-wrap:wrap; gap:6px; }
+            #${PANEL_ID} + [class*="container_"]:has(article[id^="quest-tile-"]) {
+                padding:0; margin-block-start:16px; gap:16px;
+            }
+            #${PANEL_ID} button[data-primary="true"]:not(:disabled) { background:var(--brand-600,#4752c4); color:#fff; border-color:transparent; }
+            #${PANEL_ID} button[data-primary="true"]:not(:disabled):hover { background:var(--brand-700,#3c45a5); }
+            [data-dql-native-filter="idle"] { display:none !important; }
+            #${PANEL_ID} .dql-picker { margin-top:10px; }
+            #${PANEL_ID} .dql-picker-filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; }
+            #${PANEL_ID} .dql-picker-filters label { display:flex; align-items:center; gap:8px; min-width:0; }
+            #${PANEL_ID} select { max-width:100%; min-width:0; padding:5px 8px; border:1px solid var(--background-modifier-accent,#454550);
+                border-radius:6px; background:var(--background-tertiary,#1e1f22); color:inherit; font:inherit; }
+            #${PANEL_ID} .dql-picker-list { margin:8px 0 0; padding:0; list-style:none; max-height:210px; overflow:auto; }
+            #${PANEL_ID} .dql-picker-list li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:2px 12px;
+                padding:6px 0; border-top:1px solid var(--background-modifier-accent,#454550); }
+            #${PANEL_ID} .dql-picker-list small { color:var(--text-secondary,var(--header-secondary,#b5bac1)); font-size:12px; }
+            #${PANEL_ID} .dql-picker-note { margin:6px 0 0; color:var(--text-secondary,var(--header-secondary,#b5bac1)); font-size:12px; }
+            #${PANEL_ID} .dql-progress { display:block; margin-top:12px; padding:12px; border-radius:9px;
+                background:var(--background-tertiary,#1e1f22); font-size:13px; font-variant-numeric:tabular-nums; }
             #${PANEL_ID} .dql-progress-row { margin-top:14px; }
             #${PANEL_ID} .dql-quest-name { font-weight:600; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
             #${PANEL_ID} .dql-row-top { display:flex; justify-content:space-between; align-items:baseline; gap:16px; }
@@ -362,8 +416,12 @@ module.exports = class DiscordQuestLauncher {
             #${PANEL_ID} .dql-errors { margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--background-modifier-accent); font-size:12px; }
             #${PANEL_ID} .dql-errors summary { cursor:pointer; color:var(--status-danger,#f23f43); }
             #${PANEL_ID} .dql-errors pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; color:var(--text-muted); }
-            #${PANEL_ID} button { width:auto; height:36px; padding:0 12px; display:flex; gap:7px; box-shadow:none; border-radius:7px; font:inherit; font-size:13px; }
-            #${PANEL_ID} button:disabled { opacity:.5; cursor:default; transform:none; }
+            #${PANEL_ID} button { max-width:100%; min-height:36px; padding:6px 12px; border:1px solid var(--background-modifier-accent,#454550);
+                border-radius:7px; background:var(--background-secondary,#232428); color:inherit; font:inherit; font-size:13px; font-weight:600;
+                white-space:normal; text-align:left; cursor:pointer; }
+            #${PANEL_ID} button:not(:disabled):hover { background:var(--background-modifier-hover,#ffffff18); }
+            #${PANEL_ID} button:focus-visible { outline:2px solid var(--brand-400,#7983f5); outline-offset:2px; }
+            #${PANEL_ID} button:disabled { opacity:.65; cursor:default; }
             #dql-reminders button:first-child { background:var(--background-modifier-accent,#454550); color:inherit; }
             .dql-settings input[type="checkbox"] { appearance:none; width:38px!important; height:22px!important; border-radius:20px; background:var(--background-modifier-accent,#454550); cursor:pointer; position:relative; transition:background .15s; }
             .dql-settings input[type="checkbox"]:checked { background:var(--brand-500,#5865f2); }
@@ -398,63 +456,211 @@ module.exports = class DiscordQuestLauncher {
             this.panel?.remove(); this.panel = null;
             this.filterBar?.remove(); this.filterBar = null; this.restoreCards(); return;
         }
-        this.renderFilters();
         if (!this.panel?.isConnected) {
             document.getElementById(PANEL_ID)?.remove();
-            const panel = document.createElement("div"); panel.id = PANEL_ID;
-            panel.setAttribute("role", "region"); panel.setAttribute("aria-label", "Quest progress");
-            this.progress = document.createElement("span"); this.progress.className = "dql-progress";
-            this.progressSummary = null; this.progressSignature = null;
-            this.progress.setAttribute("role", "status"); this.progress.setAttribute("aria-live", "polite");
-            this.button = document.createElement("button"); this.button.type = "button";
-            this.button.addEventListener("click", () => this.toggleExecution());
-            const header = document.createElement("div"); header.className = "dql-run-header";
-            const copy = document.createElement("div");
-            this.runStatus = document.createElement("div"); this.runStatus.className = "dql-run-status";
-            this.runHelp = document.createElement("div"); this.runHelp.className = "dql-run-help";
-            copy.append(this.runStatus, this.runHelp); header.append(copy, this.button);
-            this.errorDetails = document.createElement("details"); this.errorDetails.className = "dql-errors";
-            this.errorSummary = document.createElement("summary"); this.errorCopy = document.createElement("pre");
-            this.errorDetails.append(this.errorSummary, this.errorCopy);
-            panel.append(header, this.progress, this.errorDetails); this.panel = panel;
+            this.createQuestPanel();
         }
-        const anchor = this.acceptControls;
-        if (anchor?.parentElement?.insertBefore) {
-            if (anchor.nextSibling !== this.panel) anchor.parentElement.insertBefore(this.panel, anchor.nextSibling);
-        } else if (anchor && !this.panel.isConnected) anchor.append(this.panel);
-        this.panel.hidden = !anchor?.isConnected;
-        const running = !!this.session?.active;
-        this.runStatus.textContent = running ? "Running quests" : this.lastResult?.startsWith("Paused") ? "Paused"
-            : this.lastDetail ? "Finished with errors" : this.lastResult?.startsWith("Confirmed") ? "Run finished" : "Quest execution";
-        this.runHelp.textContent = running ? "One video and one game/activity can run together." : "Play runs all accepted quests, regardless of the filters above.";
+        const counts = this.renderFilters();
+        const heading = this.filterHeading;
+        if (heading?.parentElement?.insertBefore) {
+            if (heading.nextSibling !== this.panel) heading.parentElement.insertBefore(this.panel, heading.nextSibling);
+        } else if (heading && !this.panel.isConnected) {
+            heading.append(this.panel);
+        }
+        this.panel.hidden = !heading?.isConnected;
+        this.renderQuestActions(counts);
+        this.renderProgress(this.session);
+        if (!this.picker.hidden || this.pendingBatch) this.progress.hidden = true;
         const session = this.session;
-        const currentName = session?.runningNames.join("\n") || "Quests";
-        const counter = running && session.total ? `${session.processed}/${session.total}` : "";
-        this.renderProgress(session);
-        this.progress.title = currentName;
-        this.progress.setAttribute("aria-label", counter ? `Processed ${session.processed} of ${session.total}. ${currentName}` : "");
-        const label = running ? `${counter}\n${currentName}${session.failures.length ? ` · failed: ${session.failures.length}` : ""}` : (this.lastResult || "Accepted quests");
-        const state = running ? "pause" : "play";
-        if (this.button.dataset.state !== state) {
-            this.button.dataset.state = state;
-            this.button.innerHTML = running
-                ? '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
-                : '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M8 5.5a1 1 0 0 1 1.5-.86l10 6.5a1 1 0 0 1 0 1.72l-10 6.5A1 1 0 0 1 8 18.5z"/></svg>';
-            const buttonLabel = document.createElement("span"); buttonLabel.textContent = running ? "Pause" : "Play"; this.button.append(buttonLabel);
-        }
-        const action = running ? "Pause quests" : "Start quests";
-        this.button.setAttribute("aria-label", action);
-        this.button.setAttribute("aria-pressed", String(running));
-        this.button.disabled = !!this.acceptingQuests;
+        const running = !!session?.active;
         const detail = running ? session.failures.map(item => item.name + ": " + item.detail).join("\n") : this.lastDetail;
-        this.button.title = [action, label, detail].filter(Boolean).join("\n");
-        this.errorDetails.hidden = !detail; this.errorSummary.textContent = "Quest errors — view details";
-        this.errorCopy.textContent = detail || "";
+        this.errorDetails.hidden = !detail || !this.picker.hidden || !!this.pendingBatch;
+        if (!detail) this.errorDetails.open = false;
+        setText(this.errorCopy, detail || "");
+    }
+    createQuestPanel() {
+        const panel = document.createElement("section"); panel.id = PANEL_ID;
+        panel.setAttribute("aria-label", "Discord Quest Launcher");
+        const toolbar = document.createElement("div"); toolbar.className = "dql-toolbar";
+        this.nextStep = document.createElement("p"); this.nextStep.className = "dql-next";
+        this.nextStep.setAttribute("role", "status");
+        const actions = document.createElement("div"); actions.className = "dql-actions";
+        [this.button, this.pickButton, this.activeButton, this.rewardsButton] = [
+            () => this.runPrimaryAction(),
+            () => { this.pendingBatch = null; this.pickerOpen = true; this.lastResult = ""; this.lastDetail = ""; this.render(); },
+            () => this.selectQuestFilter("active"), () => this.selectQuestFilter("rewards")
+        ].map(action => {
+            const button = document.createElement("button"); button.type = "button";
+            button.addEventListener("click", action);
+            actions.append(button);
+            return button;
+        });
+        toolbar.append(this.nextStep, actions);
+        this.progress = document.createElement("div"); this.progress.className = "dql-progress";
+        this.progressSummary = null; this.progressSignature = null;
+        this.errorDetails = document.createElement("details"); this.errorDetails.className = "dql-errors";
+        const errorSummary = document.createElement("summary"); errorSummary.textContent = "View quest errors";
+        this.errorCopy = document.createElement("pre");
+        this.errorDetails.append(errorSummary, this.errorCopy);
+        this.picker = this.createQuestPicker();
+        panel.append(toolbar, this.picker, this.progress, this.errorDetails);
+        this.panel = panel;
+    }
+    createQuestPicker() {
+        const picker = document.createElement("div"); picker.className = "dql-picker";
+        const filters = document.createElement("div"); filters.className = "dql-picker-filters";
+        this.pickerSelects = new Map();
+        for (const [group, {label, options}] of Object.entries(NEW_QUEST_FILTERS)) {
+            const row = document.createElement("label");
+            const name = document.createElement("span"); name.textContent = label;
+            const select = document.createElement("select");
+            const any = document.createElement("option"); any.value = ""; any.textContent = group === "reward" ? "Any reward" : "Any type";
+            select.append(any);
+            for (const [key, text] of Object.entries(options)) {
+                const option = document.createElement("option"); option.value = key; option.textContent = text;
+                select.append(option);
+            }
+            select.addEventListener("change", () => {
+                if (select.value === "saved") return;
+                this.setNewQuestFilters({...this.uiSettings.newQuestFilters, [group]: select.value ? [select.value] : []});
+            });
+            row.append(name, select); filters.append(row);
+            this.pickerSelects.set(group, {select, saved: null});
+        }
+        this.pickerList = document.createElement("ul"); this.pickerList.className = "dql-picker-list";
+        this.pickerList.setAttribute("aria-label", "Quests to accept");
+        this.pickerNote = document.createElement("p"); this.pickerNote.className = "dql-picker-note";
+        this.pickerListSignature = null;
+        picker.append(filters, this.pickerList, this.pickerNote);
+        return picker;
+    }
+    setNewQuestFilters(filters) {
+        if (this.acceptingQuests) return;
+        this.uiSettings.newQuestFilters = loadNewQuestFilters(filters);
+        this.saveUI();
+        this.render();
+    }
+    renderQuestPicker(candidates) {
+        for (const [group, control] of this.pickerSelects) {
+            const selected = this.uiSettings.newQuestFilters[group];
+            if (selected.length > 1) {
+                if (!control.saved) {
+                    control.saved = document.createElement("option"); control.saved.value = "saved";
+                    control.select.append(control.saved);
+                }
+                setText(control.saved, selected.map(key => NEW_QUEST_FILTERS[group].options[key]).join(" + "));
+                control.select.value = "saved";
+            } else {
+                control.saved?.remove(); control.saved = null;
+                control.select.value = selected[0] || "";
+            }
+            control.select.disabled = !!this.acceptingQuests;
+        }
+        const rows = candidates.ready.map(({id}) => {
+            const quest = this.questStore().quests.get(id);
+            const rewards = quest?.config?.rewardsConfig?.rewards || [];
+            const labels = [...new Set(rewards.map(item => NEW_QUEST_FILTERS.reward.options[REWARD_CATEGORY[item.type]]).filter(Boolean))];
+            const type = getQuestTask(quest || {})?.startsWith("WATCH_VIDEO") ? "Watch" : "Play";
+            return {name: quest?.config?.messages?.questName || id, detail: [...labels, type].join(" · ")};
+        });
+        const signature = JSON.stringify(rows);
+        if (signature !== this.pickerListSignature) {
+            this.pickerListSignature = signature;
+            this.pickerList.replaceChildren(...rows.map(({name, detail}) => {
+                const row = document.createElement("li");
+                const title = document.createElement("span"); title.textContent = name;
+                const meta = document.createElement("small"); meta.textContent = detail;
+                row.append(title, meta); return row;
+            }));
+        }
+        const note = candidates.manual ? `${questCount(candidates.manual)} need a manual step on their cards.`
+            : !rows.length ? this.nativeFilterActive ? "No matches. Discord filters are also active." : "No matches. Try another reward or type." : "";
+        setText(this.pickerNote, note); this.pickerNote.hidden = !note;
+    }
+    currentUserId() {
+        return BdApi.Webpack?.getStore?.("UserStore")?.getCurrentUser?.()?.id || null;
+    }
+    pendingBatchQuests() {
+        if (!this.pendingBatch) return [];
+        if (this.pendingBatch.owner !== this.currentUserId()) {
+            this.pendingBatch = null;
+            return [];
+        }
+        const selection = new Set(this.pendingBatch.ids);
+        return runnableQuests(this.questStore()).filter(quest => selection.has(quest.id));
+    }
+    runPrimaryAction() {
+        if (!this.enabled || this.acceptingQuests) return;
+        if (this.session?.active) { this.toggleExecution(); return; }
+        if (this.pendingBatch) {
+            const quests = this.pendingBatchQuests();
+            if (!quests.length) { this.render(); return; }
+            if (document.querySelector('[data-mana-component="modal"], [role="dialog"]')) {
+                BdApi.UI.showToast("Close the open dialog before starting quests.", {type: "info"}); return;
+            }
+            this.execute(quests.map(quest => quest.id));
+            this.pendingBatch = null;
+            this.pickerOpen = false;
+            this.selectQuestFilter("active");
+            return;
+        }
+        if (this.pickerOpen || this.uiSettings.state === "new") {
+            this.acceptNewQuests(); return;
+        }
+        if (this.uiSettings.state === "active") { this.toggleExecution(); return; }
+        this.pickerOpen = true; this.lastResult = ""; this.lastDetail = ""; this.render();
+    }
+    renderQuestActions(counts) {
+        const state = this.uiSettings.state;
+        const running = !!this.session?.active;
+        const accepting = !!this.acceptingQuests;
+        let batch = [], runnable = [];
+        try { batch = this.pendingBatchQuests(); runnable = runnableQuests(this.questStore()); } catch {}
+        if (this.pendingBatch && !batch.length) this.pendingBatch = null;
+        const choosing = !running && !this.pendingBatch && (this.pickerOpen || state === "new");
+        const candidates = choosing && counts ? this.acceptanceCandidates() : {ready: [], manual: 0};
+        this.picker.hidden = !choosing;
+        if (choosing) this.renderQuestPicker(candidates);
+        const primary = this.button;
+        primary.dataset.state = running ? "pause" : "play";
+        primary.dataset.primary = "true";
+        primary.hidden = state === "rewards" && !running && !this.pendingBatch;
+        primary.disabled = accepting || (!running && (choosing ? !candidates.ready.length : state === "active" && !batch.length && !runnable.length));
+        const paused = this.lastResult?.startsWith("Paused");
+        if (this.lastRunSelection && this.lastRunSelection.owner !== this.currentUserId()) {
+            this.lastRunSelection = null; this.lastResult = ""; this.lastProgress = [];
+        }
+        const resumeCount = this.lastRunSelection
+            ? runnable.filter(quest => this.lastRunSelection.ids.includes(quest.id)).length : runnable.length;
+        const isResume = state === "active" && paused && this.lastResult?.startsWith("Paused");
+        setText(primary, accepting ? "Accepting…" : running ? "Pause" : batch.length ? `Start ${batch.length}`
+            : choosing ? candidates.ready.length ? `Accept ${candidates.ready.length}` : "No matches"
+            : isResume ? `Resume ${resumeCount}` : state === "active" ? `Start ${runnable.length}` : "Pick & accept");
+        if (isResume && !choosing && !batch.length && !running && !resumeCount) primary.disabled = true;
+        let status = accepting ? "Accepting quests…" : running ? "Quests running" : batch.length ? "2 · Start accepted quests"
+            : choosing ? "1 · Choose quests" : state === "active" ? "Accepted quests" : "Quest Launcher";
+        if (running && this.session.children.some(child => child.active && child.task === "STREAM_ON_DESKTOP")) {
+            status = "Share a window in a voice channel with another person.";
+        }
+        if (state === "rewards" && !running && !batch.length) status = "Use Claim Reward on a card below.";
+        setText(this.nextStep, status);
+        this.pickButton.hidden = !batch.length || running || accepting;
+        setText(this.pickButton, "Choose more");
+        this.activeButton.hidden = state !== "all" || !counts?.active || running || accepting || !!batch.length;
+        setText(this.activeButton, `In progress (${counts?.active || 0})`);
+        this.rewardsButton.hidden = state === "rewards" || !counts?.rewards || running || accepting;
+        setText(this.rewardsButton, `Rewards (${counts?.rewards || 0})`);
     }
     toggleExecution() {
         if (!this.enabled || this.acceptingQuests) return;
         if (this.session?.active) this.session.finish("paused");
-        else this.execute();
+        else {
+            const selected = this.lastResult?.startsWith("Paused") && this.lastRunSelection;
+            if (selected && selected.owner !== this.currentUserId()) {
+                this.lastRunSelection = null; this.lastResult = ""; this.render(); return;
+            }
+            this.execute(selected ? selected.ids : undefined);
+        }
     }
     renderProgress(session) {
         const rows = session?.children.filter(child => child.current).map(child => ({lane: child.lane,
@@ -504,8 +710,16 @@ module.exports = class DiscordQuestLauncher {
         }
     }
     saveUI() { BdApi.Data?.save(NAME, "uiSettings", this.uiSettings); }
+    selectQuestFilter(state) {
+        this.uiSettings.state = state;
+        this.pickerOpen = state === "new";
+        this.saveUI();
+        this.render();
+    }
     restoreCards() {
-        this.acceptControls?.remove(); this.acceptControls = null; this.acceptButton = null;
+        this.nativeFilterButton?.removeAttribute("data-dql-native-filter");
+        this.nativeFilterButton = null;
+        this.nativeFilterActive = false;
         for (const card of this.filteredCards || []) card.removeAttribute("data-dql-filter-hidden");
         this.filteredCards = new Set();
         this.filterHeading?.removeAttribute("data-dql-heading"); this.filterHeading = null;
@@ -514,10 +728,12 @@ module.exports = class DiscordQuestLauncher {
         const id = card.id?.replace(/^quest-tile-/, "");
         if (!id) return;
         try {
-            this.filterQuestStore ||= BdApi.Webpack?.getStore?.("QuestsStore") ||
-                BdApi.Webpack?.getModule?.(item => !!item?.quests && typeof item.getQuest === "function", {searchExports: true});
-            return this.filterQuestStore?.getQuest?.(id) ?? this.filterQuestStore?.quests?.get?.(id);
+            const store = this.questStore();
+            return store.getQuest(id) ?? store.quests.get?.(id);
         } catch { return undefined; }
+    }
+    questStore() {
+        return this.filterQuestStore ||= getQuestStore();
     }
     loadNoticeSettings() {
         const saved = BdApi.Data?.load(NAME, "noticeSettings") || {};
@@ -882,7 +1098,7 @@ module.exports = class DiscordQuestLauncher {
             this.filterButtons = new Map();
             for (const [key, label] of [["all", "All"], ["new", "New"], ["active", "In progress"], ["rewards", "Rewards"]]) {
                 const button = document.createElement("button"); button.type = "button";
-                button.addEventListener("click", () => { this.uiSettings.state = key; this.saveUI(); this.renderFilters(); });
+                button.addEventListener("click", () => this.selectQuestFilter(key));
                 this.filterButtons.set(key, {button, label}); bar.append(button);
             }
             const controls = heading.querySelector?.('[class*="headingControls"]');
@@ -894,7 +1110,16 @@ module.exports = class DiscordQuestLauncher {
             this.filterHeading?.removeAttribute("data-dql-heading"); this.filterHeading = heading;
         }
         if (heading.getAttribute("data-dql-heading") !== "true") heading.setAttribute("data-dql-heading", "true");
-        this.renderAcceptanceControls(heading);
+        const nativeFilter = [...(heading.querySelectorAll?.("button") || [])].find(button =>
+            /^(?:Filters|Фільтри|Фильтры)(?:\s*:\s*\d+)?$/i.test(button.textContent.trim()));
+        if (nativeFilter !== this.nativeFilterButton) {
+            this.nativeFilterButton?.removeAttribute("data-dql-native-filter");
+            this.nativeFilterButton = nativeFilter;
+        }
+        // Leave an active Discord filter accessible so it can be cleared.
+        this.nativeFilterActive = !!nativeFilter && /\d/.test(nativeFilter.textContent);
+        if (nativeFilter && !this.nativeFilterActive) nativeFilter.setAttribute("data-dql-native-filter", "idle");
+        else nativeFilter?.removeAttribute("data-dql-native-filter");
         const cards = findQuestCards();
         const live = new Set(cards.map(questCardTarget));
         for (const card of this.filteredCards || []) if (!live.has(card)) card.removeAttribute("data-dql-filter-hidden");
@@ -902,22 +1127,29 @@ module.exports = class DiscordQuestLauncher {
         const counts = {all: 0, new: 0, active: 0, rewards: 0};
         for (const card of cards) {
             const target = questCardTarget(card);
-            const info = cardInfo(card, this.questForCard(card));
-            counts.all++; if (info.state in counts) counts[info.state]++;
-            const hide = this.uiSettings.state !== "all" && this.uiSettings.state !== info.state;
+            const quest = this.questForCard(card);
+            const info = cardInfo(card, quest);
+            counts.all++;
+            const matchesNew = info.state === "new" && matchesNewQuestFilters(quest, this.uiSettings.newQuestFilters);
+            if (matchesNew) counts.new++;
+            if (info.state === "active" || info.state === "rewards") counts[info.state]++;
+            const state = this.uiSettings.state;
+            const hide = state === "new" ? !matchesNew : state !== "all" && state !== info.state;
             if (hide && target.getAttribute("data-dql-filter-hidden") !== "true") target.setAttribute("data-dql-filter-hidden", "true");
             if (!hide && target.hasAttribute("data-dql-filter-hidden")) target.removeAttribute("data-dql-filter-hidden");
         }
+        const filtered = hasNewQuestFilters(this.uiSettings.newQuestFilters);
         for (const [key, {button, label}] of this.filterButtons) {
-            const text = `${label} (${counts[key]})`;
+            const text = key === "new" && filtered ? `New · ${counts.new} ${counts.new === 1 ? "match" : "matches"}` : `${label} (${counts[key]})`;
             if (button.textContent !== text) button.textContent = text;
             const pressed = String(this.uiSettings.state === key);
             if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
-            button.title = key === "new" ? "Not accepted yet; excludes Launch Quest" :
-                cards.length ? "Display filter only. Play runs all accepted quests." : "Quest cards are not loaded or their layout is not recognized.";
+            button.title = key === "new" && filtered ? "New quests matching your saved filters" :
+                cards.length ? "" : "Quest cards are not loaded or their layout is not recognized.";
         }
+        return counts;
     }
-    execute() {
+    execute(selection) {
         if (!this.enabled || this.session?.active || this.acceptingQuests) return;
         this.lastResult = ""; this.lastDetail = "";
         const session = new ParallelSession((reason, error) => {
@@ -932,42 +1164,20 @@ module.exports = class DiscordQuestLauncher {
             this.lastResult = error ? "Stopped: " + String(error.message || "unknown error").slice(0, 180)
                 : reason === "empty" ? "No accepted quests found"
                 : reason === "stopped" ? "Stopped"
-                : reason === "paused" ? "Paused. Press play to resume."
+                : reason === "paused" ? "Paused. Select Resume quests to continue."
                 : `Confirmed ${confirmed} of ${session.total} · failed: ${failures}${session.total - confirmed - failures > 0 ? " · remaining quests await confirmation" : ""}`;
             this.session = null; this.render();
             if (reason === "stopped" || reason === "paused") return;
             if (error) console.error("[" + NAME + "] Quest script:", error);
             const messages = {empty: "No accepted incomplete quests.", done: "Queue processed. Check your rewards in Discord.",
-                error: "DiscordQuest: execution error. See the Discord console.", desktop: "This quest requires the official Discord desktop app."};
+                error: "DiscordQuest: " + String(error?.message || "Execution error. See the Discord console.").slice(0, 180), desktop: "This quest requires the official Discord desktop app."};
             messages.done = this.lastResult + ". Check your rewards in Discord.";
             const message = failures ? `Queue processed. Failed quests: ${failures}. Hover over the control for details.` : (messages[reason] || messages.done);
             BdApi.UI.showToast(message, {type: reason === "error" || failures ? "error" : "info"});
         }, () => this.render());
         this.session = session; this.render();
-        session.launch();
-    }
-    renderAcceptanceControls(heading) {
-        if (!this.acceptControls?.isConnected) {
-            const row = document.createElement("div"); row.className = "dql-accept-controls";
-            row.style.cssText = "display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:0 0 16px;padding:12px 14px;border-radius:8px;background:var(--background-secondary);color:var(--text-normal);font-size:13px";
-            this.acceptButton = document.createElement("button"); this.acceptButton.type = "button";
-            this.acceptButton.style.cssText = "padding:8px 12px;border:0;border-radius:6px;background:var(--brand-500,#5865f2);color:white;font:inherit;cursor:pointer";
-            this.acceptButton.addEventListener("click", () => this.acceptNewQuests());
-            const help = document.createElement("span"); help.id = "dql-accept-help"; help.style.color = "var(--text-muted)";
-            help.textContent = "Set your filters first. Accept applies only to visible New quests.";
-            this.acceptButton.setAttribute("aria-describedby", help.id); row.append(this.acceptButton, help); this.acceptControls = row;
-        }
-        if (heading.parentElement?.insertBefore) {
-            if (heading.nextSibling !== this.acceptControls) heading.parentElement.insertBefore(this.acceptControls, heading.nextSibling);
-        } else if (!this.acceptControls.isConnected) heading.append(this.acceptControls);
-        const candidates = this.acceptanceCandidates(), count = candidates.ready.length;
-        const disabled = !!this.acceptingQuests || !!this.session?.active || !["all", "new"].includes(this.uiSettings.state) || !count;
-        this.acceptButton.textContent = this.acceptingQuests ? "Accepting…" : `Accept new · ${count}`;
-        this.acceptControls.children[1].textContent = this.acceptingQuests ? "Waiting for Discord to confirm acceptance…" : this.session?.active ? "Pause the current run before accepting new quests."
-            : !count ? candidates.manual ? "Matching quests need manual action in Discord." : "No new quests match your filters."
-            : "Set your filters first. Accept applies only to visible New quests.";
-        this.acceptButton.disabled = disabled; this.acceptButton.style.opacity = disabled ? "0.5" : "1";
-        this.acceptButton.title = !["all", "new"].includes(this.uiSettings.state) ? "Select All or New to display new quests." : "Accept only visible New quests matching all current filters.";
+        this.lastRunSelection = selection ? {ids: [...selection], owner: this.currentUserId()} : null;
+        session.launch(selection);
     }
     acceptanceCandidates(now = Date.now()) {
         const result = {ready: [], manual: 0}; const seen = new Set();
@@ -977,10 +1187,11 @@ module.exports = class DiscordQuestLauncher {
             if (!id || seen.has(id)) continue; seen.add(id);
             const status = quest.userStatus ?? quest.user_status ?? {};
             const tasks = (quest.config?.taskConfig ?? quest.config?.taskConfigV2)?.tasks || {};
-            if (!["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY"].some(task => tasks[task]) ||
+            if (!getQuestTask(quest) ||
                 status.enrolledAt || status.enrolled_at || status.completedAt || status.completed_at || status.claimedAt || status.claimed_at ||
                 !(Date.parse(quest.config?.expiresAt) > now)) continue;
-            if (cardInfo(card, quest).state !== "new" || !["all", "new"].includes(this.uiSettings.state)) continue;
+            if (cardInfo(card, quest).state !== "new" || !["all", "new"].includes(this.uiSettings.state) ||
+                !matchesNewQuestFilters(quest, this.uiSettings.newQuestFilters)) continue;
             const buttons = [...card.querySelectorAll('button, [role="button"]')];
             if (buttons.some(button => questAction(button) === "launch")) continue;
             const button = buttons.find(button => {
@@ -1021,6 +1232,7 @@ module.exports = class DiscordQuestLauncher {
         if (!owner) { BdApi.UI.showToast("Sign in before accepting quests.", {type: "error"}); return; }
         const run = {}; this.acceptRun = run; this.acceptingQuests = true; this.render();
         const valid = () => this.enabled && this.acceptRun === run && userId() === owner;
+        const acceptedIds = [];
         let accepted = 0, manual = 0, stopped = false;
         try {
             if (document.querySelector('[data-mana-component="modal"], [role="dialog"]')) {
@@ -1036,8 +1248,8 @@ module.exports = class DiscordQuestLauncher {
                 let confirmed = false, videoClosed = !current.video;
                 for (let attempt = 0; attempt < 24; attempt++) {
                     if (!valid() || !this.isQuestsPage()) return;
-                    const store = BdApi.Webpack?.getStore?.("QuestsStore") || this.filterQuestStore;
-                    const quest = store?.getQuest?.(candidate.id) ?? store?.quests?.get?.(candidate.id);
+                    const store = this.questStore();
+                    const quest = store.getQuest(candidate.id) ?? store.quests.get?.(candidate.id);
                     const status = quest?.userStatus ?? quest?.user_status ?? {};
                     if (status.enrolledAt || status.enrolled_at || status.completedAt || status.completed_at || status.claimedAt || status.claimed_at) confirmed = true;
                     const modal = document.querySelector('[data-mana-component="modal"], [role="dialog"]');
@@ -1053,7 +1265,7 @@ module.exports = class DiscordQuestLauncher {
                         this.acceptResolve = resolve; this.acceptTimer = setTimeout(() => { this.acceptTimer = null; this.acceptResolve = null; resolve(); }, 500);
                     });
                 }
-                if (confirmed) accepted++;
+                if (confirmed) { accepted++; acceptedIds.push(candidate.id); }
                 if (!confirmed || !videoClosed) { manual++; stopped = true; break; }
                 if (document.querySelector('[data-mana-component="modal"], [role="dialog"]')) { stopped = true; break; }
             }
@@ -1063,7 +1275,10 @@ module.exports = class DiscordQuestLauncher {
         } catch (error) {
             if (valid()) BdApi.UI.showToast(`Accepted ${accepted} quests. Acceptance stopped: ${String(error.message || error).slice(0, 120)}`, {type: "error"});
         } finally {
-            if (this.acceptRun === run) { this.acceptingQuests = false; this.acceptRun = null; this.render(); }
+            if (this.acceptRun === run) {
+                if (valid() && acceptedIds.length) this.pendingBatch = {owner, ids: acceptedIds};
+                this.acceptingQuests = false; this.acceptRun = null; this.render();
+            }
         }
     }
     async checkPluginUpdate() {
@@ -1155,29 +1370,32 @@ module.exports = class DiscordQuestLauncher {
 };
 module.exports.filters = {questAction, cardCategory, classifyQuestCard, cardInfo, findQuestCards, questCardTarget};
 
-function runOriginalScript(session, lane) {
-let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
-webpackChunkdiscord_app.pop();
+function getQuestModule(name, predicate) {
+    const store = BdApi.Webpack?.getStore?.(name);
+    if (predicate(store)) return store;
+    const found = BdApi.Webpack?.getModule?.(predicate, {searchExports: true});
+    if (predicate(found)) return found;
+    throw new Error(`Discord module unavailable: ${name}. Reopen Quests or update the plugin.`);
+}
 
-let ApplicationStreamingStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getStreamerActiveStreamMetadata).exports.A;
-let RunningGameStore = Object.values(wpRequire.c).find(x => x?.exports?.Ay?.getRunningGames).exports.Ay;
-let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest).exports.A;
-let ChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getAllThreadsForParent).exports.A;
-let GuildChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.Ay?.getSFWDefaultChannel).exports.Ay;
-let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue).exports.h;
-let originalApi = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get).exports.Bo;
+function getQuestStore() {
+    return getQuestModule("QuestsStore", item => typeof item?.quests?.values === "function" && typeof item?.getQuest === "function");
+}
 
-const api = {get: (...args) => session.request(originalApi, "get", args), post: (...args) => session.request(originalApi, "post", args)};
-
-const supportedTasks = ["WATCH_VIDEO", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY", "WATCH_VIDEO_ON_MOBILE"]
-let quests = [...QuestsStore.quests.values()].filter(x => x.userStatus?.enrolledAt && !x.userStatus?.completedAt && new Date(x.config.expiresAt).getTime() > Date.now() && supportedTasks.find(y => Object.keys((x.config.taskConfig ?? x.config.taskConfigV2).tasks).includes(y)) &&
-    ((lane === "video") === ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"].includes(supportedTasks.find(y => Object.keys((x.config.taskConfig ?? x.config.taskConfigV2).tasks).includes(y)))))
+function runOriginalScript(session, lane, selection) {
+const selected = selection ? new Set(selection) : null;
+const quests = runnableQuests(getQuestStore()).filter(quest => (!selected || selected.has(quest.id)) &&
+    (lane === "video") === getQuestTask(quest).startsWith("WATCH_VIDEO"));
 let isApp = typeof DiscordNative !== "undefined"
 
 session.setQueue(quests);
 if(quests.length === 0) {
 	console.log("You don't have any uncompleted quests!"); session.finish("empty");
 } else {
+	// The raw HTTP transport also has these verbs, but accepts URL strings.
+	// Discord's REST client accepts request objects and has no Request constructor.
+	const originalApi = getQuestModule("HTTP API", item => !item?.Request && ["get", "post", "put", "patch", "del"].every(key => typeof item?.[key] === "function"));
+	const api = {get: (...args) => session.request(originalApi, "get", args), post: (...args) => session.request(originalApi, "post", args)};
 	let doJob = function() {
 		if(!session.active) return;
 		session.clearQuest();
@@ -1190,7 +1408,7 @@ if(quests.length === 0) {
 		
 		const questName = quest.config.messages.questName
 		const taskConfig = quest.config.taskConfig ?? quest.config.taskConfigV2
-		const taskName = supportedTasks.find(x => taskConfig.tasks[x] != null)
+		const taskName = getQuestTask(quest)
 		const taskData = taskConfig.tasks[taskName]
 		const applicationId = quest.config.application?.id ?? taskData.applications?.[0]?.id
 		const secondsNeeded = taskData.target
@@ -1226,6 +1444,8 @@ if(quests.length === 0) {
 			if(!isApp) {
 				console.log("This no longer works in browser for non-video quests. Use the discord desktop app to complete the", questName, "quest!"); session.finish("desktop");
 			} else {
+				const RunningGameStore = getQuestModule("RunningGameStore", item => typeof item?.getRunningGames === "function" && typeof item?.getGameForPID === "function");
+				const FluxDispatcher = getQuestModule("Dispatcher", item => typeof item?.dispatch === "function" && typeof item?.subscribe === "function" && typeof item?.unsubscribe === "function");
 				api.get({url: `/applications/public?application_ids=${applicationId}`}).then(res => {
 					const appData = res.body[0]
 					const exeName = appData.executables?.find(x => x.os === "win32")?.name?.replace(">","") ?? appData.name.replace(/[\/\\:*?"<>|]/g, "")
@@ -1282,6 +1502,8 @@ if(quests.length === 0) {
 			if(!isApp) {
 				console.log("This no longer works in browser for non-video quests. Use the discord desktop app to complete the", questName, "quest!"); session.finish("desktop");
 			} else {
+				const ApplicationStreamingStore = getQuestModule("ApplicationStreamingStore", item => typeof item?.getStreamerActiveStreamMetadata === "function");
+				const FluxDispatcher = getQuestModule("Dispatcher", item => typeof item?.dispatch === "function" && typeof item?.subscribe === "function" && typeof item?.unsubscribe === "function");
 				let realFunc = ApplicationStreamingStore.getStreamerActiveStreamMetadata
                 session.cleanup(() => { ApplicationStreamingStore.getStreamerActiveStreamMetadata = realFunc; });
 				ApplicationStreamingStore.getStreamerActiveStreamMetadata = () => ({
@@ -1310,7 +1532,13 @@ if(quests.length === 0) {
 				console.log("Remember that you need at least 1 other person to be in the vc!")
 			}
 		} else if(taskName === "PLAY_ACTIVITY") {
-			const channelId = ChannelStore.getSortedPrivateChannels()[0]?.id ?? Object.values(GuildChannelStore.getAllGuilds()).find(x => x != null && x.VOCAL.length > 0).VOCAL[0].channel.id
+			const ChannelStore = getQuestModule("ChannelStore", item => typeof item?.getSortedPrivateChannels === "function");
+			let channelId = ChannelStore.getSortedPrivateChannels()?.[0]?.id;
+			if (!channelId) {
+				const GuildChannelStore = getQuestModule("GuildChannelStore", item => typeof item?.getAllGuilds === "function");
+				channelId = Object.values(GuildChannelStore.getAllGuilds()).find(item => item?.VOCAL?.length)?.VOCAL[0]?.channel?.id;
+			}
+			if (!channelId) throw new Error("No voice/private channel available for this activity quest.");
 			const streamKey = `call:${channelId}:1`
 			
 			let fn = async () => {
