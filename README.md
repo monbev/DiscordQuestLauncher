@@ -29,6 +29,8 @@ Notification timing and sound can be adjusted in the plugin settings. New quests
 
 ## Good to know
 
+- Xbox-only and PlayStation-only quests stay visible in Discord. The launcher skips them in New, bulk acceptance, Auto and new quest alerts. Previously accepted quests stay accepted. Quests with a supported PC option remain eligible.
+
 - **All** shows every quest. **In progress** can also start quests you've already accepted.
 - Platform selection and other manual dialogs still need your input. Stream quests need you to share a window with someone in the voice channel.
 - Don't run another quest automation plugin or script at the same time.
