@@ -2,17 +2,17 @@
  * @name DiscordQuestLauncher
  * @author Suraj64x (original script), monbev (plugin)
  * @description Choose quests, manage the queue and receive background alerts for matching rewards.
- * @version 2.2.1
+ * @version 2.3.0
  * @source https://github.com/monbev/DiscordQuestLauncher
  * @updateUrl https://raw.githubusercontent.com/monbev/DiscordQuestLauncher/main/DiscordQuestLauncher.plugin.js
  */
 // SPDX-License-Identifier: GPL-3.0-only
 // Based on Suraj64x/discordquest, retrieved 2026-10-02.
-// Original quest algorithms with plugin lifecycle tracking. Updates require a user action.
+// Original quest algorithms with plugin lifecycle tracking. Updates wait for active runs to finish.
 const NAME = "DiscordQuestLauncher";
 const PANEL_ID = "discord-quest-launcher-panel";
 const FILTER_ID = "discord-quest-launcher-filters";
-const PLUGIN_VERSION = "2.2.1";
+const PLUGIN_VERSION = "2.3.0";
 const QUEST_TASKS = ["WATCH_VIDEO", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY", "WATCH_VIDEO_ON_MOBILE"];
 const UPDATE_URL = "https://raw.githubusercontent.com/monbev/DiscordQuestLauncher/main/DiscordQuestLauncher.plugin.js";
 const NEW_QUEST_FILTERS = {
@@ -1993,7 +1993,7 @@ module.exports = class DiscordQuestLauncher {
         this.retryIds = []; this.persistQueue(); this.render();
     }
     startConfirmed(ids,run = null) {
-        if (!ids.length || !this.enabled || this.owner !== this.currentUserId() ||
+        if (this.updateCandidate || !ids.length || !this.enabled || this.owner !== this.currentUserId() ||
             (this.acceptingQuests && (run !== this.acceptRun || run?.cancelled)) ||
             (this.lastRunSelection && !this.session) || window.navigator?.onLine === false ||
             Date.now() < this.retryAt || document.querySelector(DIALOG)) return [];
@@ -2008,7 +2008,7 @@ module.exports = class DiscordQuestLauncher {
         return fresh;
     }
     execute(selection,resuming = false,run = null) {
-        if (!this.enabled || this.session?.active || (this.acceptingQuests && (run !== this.acceptRun || run?.cancelled)) || this.rateLimited()) return;
+        if (this.updateCandidate || !this.enabled || this.session?.active || (this.acceptingQuests && (run !== this.acceptRun || run?.cancelled)) || this.rateLimited()) return;
         if (window.navigator?.onLine === false || document.querySelector(DIALOG)) {
             BdApi.UI.showToast("Reconnect and close any open dialog before starting.",{type:"info"}); return;
         }
@@ -2137,7 +2137,7 @@ module.exports = class DiscordQuestLauncher {
         clearTimeout(this.acceptTimer); this.acceptTimer = null; this.acceptResolve?.(); this.acceptResolve = null;
     }
     async acceptNewQuests(startAfter = false,autoIds = null) {
-        if (!this.enabled || this.acceptingQuests || (this.session?.active && !autoIds) || window.navigator?.onLine === false || this.rateLimited()) return;
+        if (this.updateCandidate || !this.enabled || this.acceptingQuests || (this.session?.active && !autoIds) || window.navigator?.onLine === false || this.rateLimited()) return;
         const owner = this.currentUserId();
         if (!owner) return BdApi.UI.showToast("Sign in before accepting quests.", {type:"error"});
         if (document.querySelector(DIALOG)) return BdApi.UI.showToast("Close the open dialog before accepting quests.", {type:"info"});
@@ -2254,7 +2254,7 @@ module.exports = class DiscordQuestLauncher {
     async checkPluginUpdate() {
         // Local feature builds must not be replaced by the stable main branch.
         if (PLUGIN_VERSION.endsWith("-dev")) return;
-        if (!this.enabled || this.updateChecking || this.updateWriting || !BdApi.Net?.fetch || !BdApi.UI?.showNotification) return;
+        if (!this.enabled || this.updateChecking || this.updateWriting || !BdApi.Net?.fetch || this.updateWaitTimer) return;
         const owner = this.updateOwner; this.updateChecking = true;
         try {
             const response = await BdApi.Net.fetch(UPDATE_URL, {timeout: 10000});
@@ -2270,15 +2270,8 @@ module.exports = class DiscordQuestLauncher {
             if (difference <= 0 || this.updateCandidate?.version === version) return;
             // Compile for syntax validation without running the downloaded code.
             new Function(source);
-            this.updateNotification?.close?.();
             this.updateCandidate = {version, source};
-            this.updateNotification = BdApi.UI.showNotification({
-                title: "DiscordQuestLauncher Update Available",
-                content: `Version ${version} is available. Update now? Active quests will finish before installation.`,
-                duration: Infinity,
-                actions: [{label: "Update", onClick: () => this.requestPluginUpdate()},
-                    {label: "Later", onClick: () => this.updateNotification?.close?.()}]
-            });
+            this.requestPluginUpdate();
         } catch (error) {
             if (this.enabled && this.updateOwner === owner) console.error(`[${NAME}] Update check:`, error);
         } finally { if (this.updateOwner === owner) this.updateChecking = false; }
@@ -2306,12 +2299,13 @@ module.exports = class DiscordQuestLauncher {
             if (!this.enabled || this.updateOwner !== owner || this.session?.active || this.acceptingQuests) return;
             await fs.promises.rename(temporary,target);
             if (!this.enabled || this.updateOwner !== owner) return;
-            this.updateNotification?.close?.(); this.updateCandidate = null;
+            this.updateCandidate = null;
             BdApi.UI.showToast(`DiscordQuestLauncher updated to ${candidate.version}.`, {type: "success"});
         } catch (error) {
             if (this.enabled && this.updateOwner === owner) {
+                this.updateCandidate = null;
                 console.error(`[${NAME}] Update installation:`, error);
-                BdApi.UI.showToast("Update failed. Try again or download the plugin from GitHub.", {type: "error"});
+                BdApi.UI.showToast("Update failed. Will retry at the next scheduled check.", {type: "error"});
             }
         } finally { if (this.updateOwner === owner) this.updateWriting = false; }
     }
@@ -2327,8 +2321,7 @@ module.exports = class DiscordQuestLauncher {
         this.acceptRun = null; this.acceptingQuests = false; clearTimeout(this.acceptTimer);
         this.acceptTimer = null; this.acceptResolve?.(); this.acceptResolve = null;
         this.updateOwner = null; clearInterval(this.updateCheckTimer); clearInterval(this.updateWaitTimer);
-        this.updateCheckTimer = null; this.updateWaitTimer = null; this.updateNotification?.close?.();
-        this.updateNotification = null; this.updateCandidate = null;
+        this.updateCheckTimer = null; this.updateWaitTimer = null; this.updateCandidate = null;
         document.removeEventListener?.("visibilitychange", this.noticeVisibilityListener);
         this.noticeVisibilityListener = null;
         if (this.audioContext) { this.audioContext.close().catch(() => {}); this.audioContext = null; }

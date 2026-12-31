@@ -37,7 +37,7 @@ Notification timing and sound can be adjusted in the plugin settings. New quests
 - If claiming a reward fails, try your browser or phone.
 - Discord updates can break compatibility. This is an unofficial plugin.
 
-Updates appear inside BetterDiscord with an **Update** button. If you're on 1.0.0, download the latest file once to get the updater.
+Starting with 2.3.0, the plugin checks the main branch at startup and every four hours. It automatically installs newer versions after active batches finish and saves a .backup copy. Older versions require one last manual update to enable this behavior.
 
 ## Credits
 
