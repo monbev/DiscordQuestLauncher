@@ -37,7 +37,7 @@ Notification timing and sound can be adjusted in the plugin settings. New quests
 - If claiming a reward fails, try your browser or phone.
 - Discord updates can break compatibility. This is an unofficial plugin.
 
-Starting with 2.3.0, the plugin checks the main branch at startup and every four hours. It automatically installs newer versions after active batches finish and saves a .backup copy. Older versions require one last manual update to enable this behavior.
+If you have 2.3.0 or earlier, replace the plugin file manually once. Starting with 2.3.1, the plugin checks the main branch at startup and every four hours. It automatically installs newer versions after active batches finish and saves a .backup copy.
 
 ## Credits
 

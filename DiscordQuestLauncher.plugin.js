@@ -2,7 +2,7 @@
  * @name DiscordQuestLauncher
  * @author Suraj64x (original script), monbev (plugin)
  * @description Choose quests, manage the queue and receive background alerts for matching rewards.
- * @version 2.3.0
+ * @version 2.3.1
  * @source https://github.com/monbev/DiscordQuestLauncher
  * @updateUrl https://raw.githubusercontent.com/monbev/DiscordQuestLauncher/main/DiscordQuestLauncher.plugin.js
  */
@@ -12,7 +12,7 @@
 const NAME = "DiscordQuestLauncher";
 const PANEL_ID = "discord-quest-launcher-panel";
 const FILTER_ID = "discord-quest-launcher-filters";
-const PLUGIN_VERSION = "2.3.0";
+const PLUGIN_VERSION = "2.3.1";
 const QUEST_TASKS = ["WATCH_VIDEO", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY", "WATCH_VIDEO_ON_MOBILE"];
 const UPDATE_URL = "https://raw.githubusercontent.com/monbev/DiscordQuestLauncher/main/DiscordQuestLauncher.plugin.js";
 const NEW_QUEST_FILTERS = {
@@ -2294,10 +2294,16 @@ module.exports = class DiscordQuestLauncher {
             const fs = require("fs"), path = require("path");
             const target = path.join(folder, NAME + ".plugin.js");
             const temporary = target + ".tmp";
-            await fs.promises.copyFile(target, target + ".backup");
-            await fs.promises.writeFile(temporary, candidate.source, "utf8");
-            if (!this.enabled || this.updateOwner !== owner || this.session?.active || this.acceptingQuests) return;
-            await fs.promises.rename(temporary,target);
+            // BetterDiscord exposes synchronous file methods, without fs.promises or copyFile.
+            const installed = fs.readFileSync(target, "utf8");
+            fs.writeFileSync(target + ".backup", installed, "utf8");
+            try {
+                fs.writeFileSync(temporary, candidate.source, "utf8");
+                if (fs.readFileSync(temporary, "utf8") !== candidate.source) throw new Error("Update verification failed");
+                fs.renameSync(temporary, target);
+            } finally {
+                try { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); } catch {}
+            }
             if (!this.enabled || this.updateOwner !== owner) return;
             this.updateCandidate = null;
             BdApi.UI.showToast(`DiscordQuestLauncher updated to ${candidate.version}.`, {type: "success"});
